@@ -1,0 +1,6 @@
+/target
+.env
+pump_scanner.log
+trades.csv
+stderr*.log
+stdout*.log
