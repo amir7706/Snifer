@@ -35,11 +35,11 @@ pub enum TradeStatus {
 impl std::fmt::Display for TradeStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TradeStatus::Pending => write!(f, "PEND"),
-            TradeStatus::Success => write!(f, " OK "),
-            TradeStatus::Rejected => write!(f, "REJ"),
-            TradeStatus::Error => write!(f, "ERR"),
-            TradeStatus::Rug => write!(f, "RUG"),
+            TradeStatus::Pending => write!(f, "Pending"),
+            TradeStatus::Success => write!(f, "Success"),
+            TradeStatus::Rejected => write!(f, "Rejected"),
+            TradeStatus::Error => write!(f, "Error"),
+            TradeStatus::Rug => write!(f, "Rug"),
         }
     }
 }
@@ -51,6 +51,9 @@ pub struct PumpSwapAccounts {
     pub pool: String,
     pub fee_account: String,
     pub program_id: String,
+    pub mint: String,
+    pub liq_sol: f64,
+    pub token_decimals: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -59,15 +62,25 @@ pub struct RaydiumAccounts {
     pub amm: String,
     pub amm_authority: String,
     pub open_orders: String,
-    pub lp_mint: String,
+    pub target_orders: String,
     pub coin_vault: String,
     pub pc_vault: String,
     pub market_program: String,
     pub market: String,
-    pub req_q: String,
-    pub event_q: String,
     pub bids: String,
     pub asks: String,
+    pub event_q: String,
+    pub liq_sol: f64,
+    pub token_decimals: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct MeteoraAccounts {
+    pub program_id: String,
+    pub pool: String,
+    pub sol_vault: String,
+    pub token_vault: String,
+    pub fee_account: String,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +98,9 @@ pub struct TokenMigration {
     pub gap_pct: f64,
     pub pump_swap_accounts: Option<PumpSwapAccounts>,
     pub raydium_accounts: Option<RaydiumAccounts>,
+    pub meteora_accounts: Option<MeteoraAccounts>,
+    pub pool_address: String,
+    pub token_decimals: u8,
 }
 
 pub fn chrono_now() -> String {

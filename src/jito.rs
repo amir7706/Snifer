@@ -1,132 +1,141 @@
-use crate::config::{JITO_TIP_ACCOUNT, JITO_TIP_SOL, COMPUTE_UNITS};
 use anyhow::Result;
 use serde_json::json;
-use solana_sdk::{
-    compute_budget::ComputeBudgetInstruction,
-    instruction::{AccountMeta, Instruction},
-    message::{Message, VersionedMessage},
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
-    system_instruction,
-    transaction::VersionedTransaction,
-};
+use solana_sdk::transaction::VersionedTransaction;
+use base64::Engine;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use futures::future::select_all;
 
 pub struct JitoClient {
     client: reqwest::Client,
-    url: String,
-    tip_pubkey: Pubkey,
+    urls: Vec<String>,
+    current_idx: Arc<RwLock<usize>>,
 }
 
 impl JitoClient {
-    pub fn new(jito_url: &str) -> Self {
-        let tip_pubkey = JITO_TIP_ACCOUNT.parse().expect("Invalid Jito tip account");
+    pub fn new(jito_urls: Vec<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
-            url: jito_url.to_string(),
-            tip_pubkey,
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            urls: jito_urls,
+            current_idx: Arc::new(RwLock::new(0)),
         }
     }
 
-    pub fn build_bundle(
-        &self,
-        swap_tx: &VersionedTransaction,
-        keypair: &Keypair,
-        tip_sol: f64,
-    ) -> Vec<String> {
-        let tip_ix = Instruction {
-            program_id: solana_sdk::system_program::id(),
-            accounts: vec![
-                AccountMeta::new(keypair.pubkey(), true),
-                AccountMeta::new(self.tip_pubkey, false),
-            ],
-            data: system_instruction::transfer(
-                &keypair.pubkey(),
-                &self.tip_pubkey,
-                (tip_sol * 1_000_000_000.0) as u64,
-            )
-            .data,
-        };
-
-        let blockhash = swap_tx.message.recent_blockhash();
-        let msg = Message::new(&[tip_ix], Some(&keypair.pubkey()));
-        let tip_tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[keypair])
-            .unwrap_or_else(|_| panic!("tip tx failed"));
-
-        let mut bundle_txs = Vec::new();
-        let swap_bytes = bincode::serialize(swap_tx).unwrap_or_default();
-        bundle_txs.push(bs58::encode(&swap_bytes).into_string());
-        let tip_bytes = bincode::serialize(&tip_tx).unwrap_or_default();
-        bundle_txs.push(bs58::encode(&tip_bytes).into_string());
-        bundle_txs
+    pub async fn current_url(&self) -> String {
+        let idx = *self.current_idx.read().await;
+        self.urls[idx % self.urls.len()].clone()
     }
 
-    pub async fn send_bundle(&self, swap_tx: &VersionedTransaction, keypair: &Keypair, tip_sol: f64) -> Result<String> {
-        let bundle = self.build_bundle(swap_tx, keypair, tip_sol);
+    async fn rotate_url(&self) -> String {
+        let mut idx = self.current_idx.write().await;
+        *idx = (*idx + 1) % self.urls.len();
+        let new_url = self.urls[*idx].clone();
+        crate::logger::log_msg("JITO", &format!("Rotating to Jito: {}", new_url));
+        new_url
+    }
+
+    pub async fn send_bundle(&self, swap_tx: &VersionedTransaction) -> Result<String> {
+        let tx_bytes = bincode::serialize(swap_tx)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize tx: {}", e))?;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let encoded = engine.encode(&tx_bytes);
 
         let body = json!({
             "jsonrpc": "2.0", "id": 1,
             "method": "sendBundle",
-            "params": [bundle]
+            "params": [
+                [encoded],
+                { 
+                    "encoding": "base64",
+                    "maxSupportedTransactionVersion": 0 
+                }
+            ]
         });
 
-        let resp: serde_json::Value = self.client
-            .post(&self.url)
-            .json(&body)
-            .send()
-            .await?
-            .json()
-            .await?;
+        // Parallel Submission: Send to all Jito regional endpoints simultaneously
+        let mut futures = Vec::new();
+        for url in &self.urls {
+            let client = self.client.clone();
+            let body_clone = body.clone();
+            let url_clone = url.clone();
+            futures.push(tokio::spawn(async move {
+                match client.post(&url_clone).json(&body_clone).send().await {
+                    Ok(resp) => {
+                        match resp.json::<serde_json::Value>().await {
+                            Ok(json) => {
+                                if let Some(bundle_id) = json["result"].as_str() {
+                                    return Ok(bundle_id.to_string());
+                                }
+                                if let Some(err) = json.get("error") {
+                                    let msg = err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown");
+                                    return Err(anyhow::anyhow!("Jito error on {}: {}", url_clone, msg));
+                                }
+                                Err(anyhow::anyhow!("Unexpected response from {}", url_clone))
+                            }
+                            Err(e) => Err(anyhow::anyhow!("JSON decode error on {}: {}", url_clone, e))
+                        }
+                    }
+                    Err(e) => Err(anyhow::anyhow!("HTTP error on {}: {}", url_clone, e))
+                }
+            }));
+        }
 
-        let bundle_id = resp["result"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Jito sendBundle failed: {:?}", resp))?;
+        // Wait for the first success or for all to fail
+        let mut last_err = anyhow::anyhow!("All Jito submissions failed");
+        let mut results = select_all(futures).await;
+        
+        loop {
+            match results.0 {
+                Ok(Ok(bundle_id)) => return Ok(bundle_id),
+                Ok(Err(e)) => last_err = e,
+                Err(e) => last_err = anyhow::anyhow!("Task join error: {}", e),
+            }
 
-        Ok(bundle_id.to_string())
+            if results.2.is_empty() { break; }
+            results = select_all(results.2).await;
+        }
+
+        Err(last_err)
     }
 
-    pub async fn get_bundle_status(&self, bundle_id: &str) -> Result<String> {
+    pub async fn get_bundle_status(&self, bundle_id: &str) -> Result<(String, serde_json::Value)> {
         let body = json!({
             "jsonrpc": "2.0", "id": 1,
             "method": "getBundleStatuses",
             "params": [[bundle_id]]
         });
 
-        let resp: serde_json::Value = self.client
-            .post(&self.url)
-            .json(&body)
-            .send()
-            .await?
-            .json()
-            .await?;
+        let mut last_err = anyhow::anyhow!("Unknown error");
+        for _ in 0..2 {
+            let url = self.current_url().await;
+            match self.client.post(&url).json(&body).send().await {
+                Ok(resp) => {
+                    let resp_val: serde_json::Value = resp.json().await?;
+                    if let Some(bundle) = resp_val["result"]["value"].as_array().and_then(|a| a.first()) {
+                        let status = bundle["confirmation_status"]
+                            .as_str()
+                            .or_else(|| bundle["status"].as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
 
-        let status = resp["result"]["value"][0]["status"]
-            .as_str()
-            .unwrap_or("unknown")
-            .to_string();
-
-        Ok(status)
-    }
-
-    pub async fn get_bundle_transactions(&self, bundle_id: &str) -> Result<Vec<String>> {
-        let body = json!({
-            "jsonrpc": "2.0", "id": 1,
-            "method": "getBundleStatuses",
-            "params": [[bundle_id]]
-        });
-
-        let resp: serde_json::Value = self.client
-            .post(&self.url)
-            .json(&body)
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        let txs = resp["result"]["value"][0]["transactions"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default();
-
-        Ok(txs)
+                        let normalized = match status.as_str() {
+                            "landed" | "confirmed" | "finalized" => "success".to_string(),
+                            "failed" | "rejected" | "dropped" => "failed".to_string(),
+                            other => other.to_string(),
+                        };
+                        return Ok((normalized, resp_val));
+                    }
+                    last_err = anyhow::anyhow!("Bundle status not found for {}", bundle_id);
+                }
+                Err(e) => {
+                    last_err = anyhow::anyhow!("Jito status HTTP error: {}", e);
+                    self.rotate_url().await;
+                }
+            }
+        }
+        Err(last_err)
     }
 }

@@ -1,14 +1,245 @@
-use crate::config::{Config, MIN_GAP_PCT, MAX_GAP_PCT, MIN_SOL_RESERVE};
+use crate::config::{Config, MIN_SOL_RESERVE, MIN_GAP_PCT, MAX_GAP_PCT};
 use crate::rpc_client::RpcClient;
 use crate::types::*;
-use crate::dex;
-use crate::types::TradeStatus;
+use crate::bitquery::PoolEvent;
 use anyhow::Result;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Instant;
 
-/// Fallback graduation price if bonding curve fetch fails
 pub const PUMP_GRAD_PRICE: f64 = 85.0 / 206_900_000.0;
+
+pub struct MigrationProcessor {
+    rpc: RpcClient,
+    cfg: Config,
+    pump_price_cache: Mutex<HashMap<String, (f64, Instant)>>,
+}
+
+impl MigrationProcessor {
+    pub fn new(cfg: Config) -> Self {
+        let rpc = RpcClient::new(&cfg);
+        Self { rpc, cfg, pump_price_cache: Mutex::new(HashMap::new()) }
+    }
+
+    fn log(&self, msg: &str) {
+        crate::logger::log_msg("MIG", msg);
+    }
+
+    /// Process a pool event from Bitquery gRPC (dex_pools).
+    pub async fn process_event(&self, event: &PoolEvent) -> Result<Option<TokenMigration>> {
+        let mint = match &event.mint {
+            Some(m) => m.clone(),
+            None => return Ok(None),
+        };
+
+        // Get pump price from cache or RPC
+        let pump_price = self.get_pump_price(&mint).await;
+
+        // Calculate dex price from pool post-amounts with proper decimals
+        let (dex_price, liq_sol, token_decimals) = match (event.base_post_amt, event.quote_post_amt,
+                                          event.base_decimals, event.quote_decimals) {
+            (Some(b), Some(q), Some(bd), Some(qd)) => {
+                let b_amt = b as f64 / 10_f64.powi(bd as i32);
+                let q_amt = q as f64 / 10_f64.powi(qd as i32);
+                let price = if b_amt > 0.0 { q_amt / b_amt } else { 0.0 };
+                let liq = q_amt; // quote side is SOL (Wrapped SOL)
+                let td = bd.min(18) as u8; // token decimals (base currency)
+                (price, liq, td)
+            }
+            _ => {
+                self.log(&format!("NO_PRICE_DATA for {} (base_amt={:?} quote_amt={:?} bd={:?} qd={:?})",
+                    crate::types::shorten_mint(&mint),
+                    event.base_post_amt, event.quote_post_amt,
+                    event.base_decimals, event.quote_decimals));
+                (0.0, 0.0, 6u8)
+            }
+        };
+
+        if pump_price <= 0.0 || dex_price <= 0.0 {
+            if dex_price <= 0.0 {
+                self.log(&format!("SKIP {}: dex_price=0 pump_price={:.8}", 
+                    crate::types::shorten_mint(&mint), pump_price));
+            }
+            return Ok(None);
+        }
+
+        let gap_pct = ((dex_price - pump_price) / pump_price) * 100.0;
+
+        // Quick negative check — skip heavily negative gaps to save RPC calls
+        if gap_pct < -50.0 {
+            return Ok(None);
+        }
+
+        if gap_pct.abs() < MIN_GAP_PCT && MIN_GAP_PCT > 0.0 {
+            return Ok(None);
+        }
+        if gap_pct.abs() > MAX_GAP_PCT {
+            return Ok(None);
+        }
+
+        self.log(&format!("GAP: {} {} gap={:+.2}% pump={:.8} dex={:.8} liq={:.1}",
+            crate::types::shorten_mint(&mint), event.dex, gap_pct, pump_price, dex_price, liq_sol));
+
+        let pump_accts = build_pump_swap_accounts(event, &mint, liq_sol, token_decimals);
+        let ray_accts = build_raydium_accounts(event, liq_sol, token_decimals);
+
+        Ok(Some(TokenMigration {
+            idx: 0,
+            trade_id: 0,
+            trade_status: TradeStatus::Pending,
+            mint: mint.clone(),
+            mint_short: crate::types::shorten_mint(&mint),
+            timestamp: crate::types::chrono_now(),
+            dex: event.dex.clone(),
+            liq_sol,
+            pump_price,
+            dex_price,
+            gap_pct,
+            pump_swap_accounts: pump_accts,
+            raydium_accounts: ray_accts,
+            meteora_accounts: None,
+            pool_address: event.pool_address.clone(),
+            token_decimals,
+        }))
+    }
+}
+
+const PUMPSWAP_ID: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+const RAYDIUM_ID: &str = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8";
+
+/// Build PumpSwap accounts from pool event instruction accounts.
+/// PumpSwap pool creation has varying account layouts depending on the instruction.
+/// We extract pool, vaults, and fee from known positions.
+fn build_pump_swap_accounts(event: &crate::bitquery::PoolEvent, mint: &str, liq_sol: f64, token_decimals: u8) -> Option<PumpSwapAccounts> {
+    if event.dex != DexDestination::PumpSwap { return None; }
+    
+    let a = &event.ix_accounts;
+    if a.len() < 4 {
+        return None;
+    }
+
+    // Try to find the pool address and vaults from the instruction accounts.
+    // PumpSwap pool creation typically has: pool, user, base_mint, quote_mint, 
+    // pool_base_vault, pool_quote_vault, ...
+    // The exact layout varies, so we use the pool_address from the event
+    // and the first few accounts as vaults.
+    let pool = if !event.pool_address.is_empty() {
+        event.pool_address.clone()
+    } else {
+        a[0].clone()
+    };
+
+    // For PumpSwap, accounts[0] and [1] are typically sol_vault and token_vault
+    // But this depends on the instruction type. Use what we have.
+    let (sol_vault, token_vault, fee_account) = if a.len() >= 4 {
+        (a[0].clone(), a[1].clone(), a[3].clone())
+    } else {
+        return None;
+    };
+
+    Some(PumpSwapAccounts {
+        sol_vault,
+        token_vault,
+        pool,
+        fee_account,
+        program_id: PUMPSWAP_ID.to_string(),
+        mint: mint.to_string(),
+        liq_sol,
+        token_decimals,
+    })
+}
+
+/// Build Raydium accounts from pool event instruction accounts.
+/// Raydium initialize2 account layout (Bitquery may offset these):
+fn build_raydium_accounts(event: &crate::bitquery::PoolEvent, liq_sol: f64, token_decimals: u8) -> Option<RaydiumAccounts> {
+    if event.dex != DexDestination::RaydiumAmmV4 { return None; }
+    
+    let a = &event.ix_accounts;
+    
+    // Raydium initialize2 has ~20 accounts. The exact indices depend on
+    // how Bitquery reports them. Try multiple known layouts.
+    if a.len() >= 22 {
+        // Layout variant 1: indices as previously used (Bitquery format)
+        Some(RaydiumAccounts {
+            program_id: RAYDIUM_ID.to_string(),
+            amm: a[10].clone(),
+            amm_authority: a[11].clone(),
+            open_orders: a[12].clone(),
+            target_orders: if a.len() > 13 { a[13].clone() } else { a[12].clone() },
+            coin_vault: a[14].clone(),
+            pc_vault: a[15].clone(),
+            market_program: a[20].clone(),
+            market: a[21].clone(),
+            bids: if a.len() > 24 { a[24].clone() } else { String::new() },
+            asks: if a.len() > 25 { a[25].clone() } else { String::new() },
+            event_q: if a.len() > 23 { a[23].clone() } else { String::new() },
+            liq_sol,
+            token_decimals,
+        })
+    } else if a.len() >= 16 {
+        // Layout variant 2: direct instruction accounts
+        Some(RaydiumAccounts {
+            program_id: RAYDIUM_ID.to_string(),
+            amm: a[3].clone(),
+            amm_authority: a[4].clone(),
+            open_orders: a[5].clone(),
+            target_orders: a[6].clone(),
+            coin_vault: a[9].clone(),
+            pc_vault: a[10].clone(),
+            market_program: a[14].clone(),
+            market: a[15].clone(),
+            bids: String::new(),
+            asks: String::new(),
+            event_q: String::new(),
+            liq_sol,
+            token_decimals,
+        })
+    } else {
+        None
+    }
+}
+
+impl MigrationProcessor {
+    async fn get_pump_price(&self, mint: &str) -> f64 {
+        // Check cache first (30s TTL)
+        if let Ok(cache) = self.pump_price_cache.lock() {
+            if let Some((price, t)) = cache.get(mint) {
+                if t.elapsed() < std::time::Duration::from_secs(30) {
+                    return *price;
+                }
+            }
+        }
+
+        // Fetch from RPC
+        let pump_prog = &self.cfg.pump_fun_program;
+        let price = match derive_bonding_curve(mint, pump_prog) {
+            Some(key) => {
+                match self.rpc.get_account_info(&key).await {
+                    Ok(data) => decode_bonding_curve(&data)
+                        .map(|s| calculate_pump_price(&s))
+                        .unwrap_or(PUMP_GRAD_PRICE),
+                    Err(_) => PUMP_GRAD_PRICE,
+                }
+            }
+            None => PUMP_GRAD_PRICE,
+        };
+
+        let price = if price > 0.0 && !price.is_nan() { price } else { PUMP_GRAD_PRICE };
+
+        if let Ok(mut cache) = self.pump_price_cache.lock() {
+            cache.insert(mint.to_string(), (price, Instant::now()));
+            // Prune cache if too large
+            if cache.len() > 500 {
+                let old: Vec<String> = cache.iter()
+                    .filter(|(_, (_, t))| t.elapsed() > std::time::Duration::from_secs(120))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in old { cache.remove(&k); }
+            }
+        }
+        price
+    }
+}
 
 pub struct BondingCurveState {
     pub mint: [u8; 32],
@@ -70,317 +301,4 @@ fn derive_bonding_curve(mint: &str, pump_program: &str) -> Option<String> {
         &[b"bonding-curve", mpk.as_ref()], &ppk,
     );
     Some(pda.to_string())
-}
-
-pub struct MigrationProcessor {
-    rpc: RpcClient,
-    cfg: Config,
-}
-
-impl MigrationProcessor {
-    pub fn new(cfg: Config) -> Self {
-        let rpc = RpcClient::new(&cfg);
-        Self { rpc, cfg }
-    }
-
-    fn log_msg(&self, msg: &str) {
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true).append(true).open("pump_scanner.log")
-        {
-            let _ = writeln!(f, "[{}] {}", chrono_now_static(), msg);
-        }
-    }
-
-    pub async fn process_log(
-        &self,
-        logs: &[String],
-        signature: &str,
-    ) -> Result<Option<TokenMigration>> {
-        let joined = logs.join(" ");
-        let dex = dex::detect_dex(&joined);
-        let dex = match dex {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-
-        // Fetch transaction and bonding curve in parallel
-        let tx_future = self.rpc.get_transaction_with_retry(signature, 5);
-        let mint = extract_mint_from_logs(&logs).unwrap_or_default();
-        let bc_future = async {
-            let bc_key = derive_bonding_curve(&mint, &self.cfg.pump_fun_program)?;
-            self.rpc.get_account_info(&bc_key).await.ok()
-                .and_then(|data| decode_bonding_curve(&data))
-                .map(|s| calculate_pump_price(&s))
-        };
-
-        let (tx_result, pump_price) = tokio::join!(tx_future, bc_future);
-        let tx = tx_result?;
-        let pump_price = pump_price.unwrap_or(PUMP_GRAD_PRICE);
-
-        if pump_price <= 0.0 || pump_price.is_nan() {
-            self.log_msg("WARNING: pump price invalid, using fallback constant");
-        }
-        let pump_price = if pump_price > 0.0 && !pump_price.is_nan() { pump_price } else { PUMP_GRAD_PRICE };
-
-        // Use DEX-specific vault extraction first (precise), fall back to greedy sum
-        let vault_balances = self.fetch_vault_balances_fallback(&tx, &dex).await
-            .or_else(|| extract_vault_balances(&tx));
-
-        let (sol_reserve, token_reserve) = match vault_balances {
-            Some(b) => b,
-            None => {
-                self.log_msg(&format!("REJECTED: no vault balances (sig={})", &signature[..12]));
-                return Ok(None);
-            }
-        };
-
-        if sol_reserve < MIN_SOL_RESERVE {
-            self.log_msg(&format!("REJECTED: {} SOL < MIN {}", sol_reserve, MIN_SOL_RESERVE));
-            return Ok(None);
-        }
-
-        let dex_price = sol_reserve / token_reserve;
-        let mint_addr = match find_mint_address(&tx) {
-            Some(m) => m,
-            None => {
-                self.log_msg("REJECTED: no mint in tx");
-                return Ok(None);
-            }
-        };
-
-        let gap_pct = if pump_price > 0.0 {
-            ((dex_price - pump_price) / pump_price) * 100.0
-        } else {
-            0.0
-        };
-
-        if gap_pct.abs() < MIN_GAP_PCT && MIN_GAP_PCT > 0.0 {
-            self.log_msg(&format!("REJECTED: gap {}% < MIN {}%", gap_pct, MIN_GAP_PCT));
-            return Ok(None);
-        }
-
-        if gap_pct.abs() > MAX_GAP_PCT {
-            self.log_msg(&format!("REJECTED: gap {}% > MAX {}%", gap_pct, MAX_GAP_PCT));
-            return Ok(None);
-        }
-
-        self.log_msg(&format!("GAP: {} {} | liq={:.1} | pump={:.8} dex={:.8} gap={:+.2}%",
-            &mint_addr[..12], dex, sol_reserve, pump_price, dex_price, gap_pct));
-
-        let pump_swap_accounts = if dex == DexDestination::PumpSwap {
-            extract_pumpswap_accounts(&tx, &self.cfg)
-        } else {
-            None
-        };
-
-        let raydium_accounts = if dex == DexDestination::RaydiumAmmV4 {
-            extract_raydium_accounts(&tx, &self.cfg)
-        } else {
-            None
-        };
-
-        Ok(Some(TokenMigration {
-            idx: 0,
-            trade_id: 0,
-            trade_status: TradeStatus::Pending,
-            mint: mint_addr.clone(),
-            mint_short: shorten_mint(&mint_addr),
-            timestamp: chrono_now(),
-            dex,
-            liq_sol: sol_reserve,
-            pump_price,
-            dex_price,
-            gap_pct,
-            pump_swap_accounts,
-            raydium_accounts,
-        }))
-    }
-
-    async fn fetch_vault_balances_fallback(&self, tx: &TxResult, dex: &DexDestination) -> Option<(f64, f64)> {
-        let inner = tx.meta.inner_instructions.as_ref()?;
-        let addr_map = Self::build_address_map(tx);
-
-        let (target_program, sol_idx, token_idx) = match dex {
-            DexDestination::PumpSwap => (&self.cfg.pumpswap_amm[..], 2usize, 3usize),
-            DexDestination::RaydiumAmmV4 => (&self.cfg.raydium_amm_v4[..], 10usize, 11usize),
-            _ => return None,
-        };
-
-        for group in inner {
-            let list = group.get("instructions").and_then(|i| i.as_array())?;
-            for inst in list {
-                let pid = match inst.get("programId").and_then(|v| v.as_str())
-                    .or_else(|| inst.get("program_id").and_then(|v| v.as_str())) {
-                    Some(p) => p,
-                    None => continue,
-                };
-                if !pid.contains(target_program) { continue; }
-
-                let accounts_val = match inst.get("accounts").and_then(|v| v.as_array()) {
-                    Some(a) => a,
-                    None => continue,
-                };
-
-                let accounts: Vec<String> = accounts_val.iter()
-                    .filter_map(|v| Self::resolve_account(v, &addr_map))
-                    .collect();
-
-                if sol_idx >= accounts.len() || token_idx >= accounts.len() { continue; }
-
-                let accts = self.rpc.get_multiple_accounts(
-                    &[accounts[sol_idx].clone(), accounts[token_idx].clone()]
-                ).await.ok()?;
-                if accts.len() < 2 { continue; }
-
-                let sol_lamports = accts[0].lamports.unwrap_or(0) as f64;
-                if sol_lamports == 0.0 { continue; }
-                let sol = sol_lamports / 1_000_000_000.0;
-
-                let token = if let Some(b64) = accts[1].data.first().and_then(|v| v.as_str()) {
-                    use base64::Engine;
-                    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        if raw.len() >= 72 {
-                            let amt = u64::from_le_bytes(raw[64..72].try_into().unwrap_or([0; 8]));
-                            (amt as f64) / 1_000_000.0
-                        } else { 0.0 }
-                    } else { 0.0 }
-                } else { 0.0 };
-
-                if sol > 0.0 && token > 0.0 {
-                    self.log_msg(&format!("VAULT_FALLBACK SUCCESS: {:.1} SOL / {:.0} tok", sol, token));
-                    return Some((sol, token));
-                }
-            }
-        }
-        None
-    }
-
-    fn build_address_map(tx: &TxResult) -> Vec<String> {
-        let mut map: Vec<String> = tx.transaction.message.account_keys
-            .iter().map(|k| k.pubkey.clone()).collect();
-        if let Some(ref loaded) = tx.meta.loaded_addresses {
-            map.extend(loaded.writable.iter().cloned());
-            map.extend(loaded.readonly.iter().cloned());
-        }
-        map
-    }
-
-    fn resolve_account(val: &serde_json::Value, addr_map: &[String]) -> Option<String> {
-        val.as_str()
-            .map(|s| s.to_string())
-            .or_else(|| {
-                val.as_u64().and_then(|idx| {
-                    addr_map.get(idx as usize).cloned()
-                })
-            })
-    }
-}
-
-fn extract_pumpswap_accounts(tx: &TxResult, cfg: &Config) -> Option<PumpSwapAccounts> {
-    let inner = tx.meta.inner_instructions.as_ref()?;
-    let addr_map = MigrationProcessor::build_address_map(tx);
-    let target = &cfg.pumpswap_amm;
-
-    for group in inner {
-        let list = group.get("instructions").and_then(|i| i.as_array())?;
-        for inst in list {
-            let pid = inst.get("programId").and_then(|v| v.as_str())
-                .or_else(|| inst.get("program_id").and_then(|v| v.as_str()))?;
-            if !pid.contains(target) { continue; }
-
-            let accounts_val = inst.get("accounts").and_then(|v| v.as_array())?;
-            let accounts: Vec<String> = accounts_val.iter()
-                .filter_map(|v| MigrationProcessor::resolve_account(v, &addr_map))
-                .collect();
-
-            if accounts.len() < 6 { continue; }
-
-            return Some(PumpSwapAccounts {
-                sol_vault: accounts[0].clone(),
-                token_vault: accounts[1].clone(),
-                pool: accounts[2].clone(),
-                fee_account: accounts[3].clone(),
-                program_id: pid.to_string(),
-            });
-        }
-    }
-    None
-}
-
-fn extract_raydium_accounts(tx: &TxResult, cfg: &Config) -> Option<RaydiumAccounts> {
-    let inner = tx.meta.inner_instructions.as_ref()?;
-    let addr_map = MigrationProcessor::build_address_map(tx);
-    let target = &cfg.raydium_amm_v4;
-
-    for group in inner {
-        let list = group.get("instructions").and_then(|i| i.as_array())?;
-        for inst in list {
-            let pid = inst.get("programId").and_then(|v| v.as_str())
-                .or_else(|| inst.get("program_id").and_then(|v| v.as_str()))?;
-            if !pid.contains(target.as_str()) { continue; }
-
-            let accounts_val = inst.get("accounts").and_then(|v| v.as_array())?;
-            let accounts: Vec<String> = accounts_val.iter()
-                .filter_map(|v| MigrationProcessor::resolve_account(v, &addr_map))
-                .collect();
-
-            if accounts.len() < 22 { continue; }
-
-            return Some(RaydiumAccounts {
-                program_id: pid.to_string(),
-                amm: accounts.get(10)?.clone(),
-                amm_authority: accounts.get(11)?.clone(),
-                open_orders: accounts.get(12)?.clone(),
-                lp_mint: accounts.get(13)?.clone(),
-                coin_vault: accounts.get(14)?.clone(),
-                pc_vault: accounts.get(15)?.clone(),
-                market_program: accounts.get(20)?.clone(),
-                market: accounts.get(21)?.clone(),
-                req_q: accounts.get(22)?.clone(),
-                event_q: accounts.get(23)?.clone(),
-                bids: accounts.get(24)?.clone(),
-                asks: accounts.get(25)?.clone(),
-            });
-        }
-    }
-    None
-}
-
-fn extract_mint_from_logs(logs: &[String]) -> Option<String> {
-    for bal in logs {
-        if let Some(part) = bal.split_whitespace().find(|w| w.len() > 40) {
-            let clean = part.trim_end_matches(&[',', '.', ')', ']', '}'][..]);
-            if clean.len() >= 32 && clean.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return Some(clean.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn extract_vault_balances(tx: &TxResult) -> Option<(f64, f64)> {
-    let wsol = "So11111111111111111111111111111111111111112";
-    let mut sol = 0.0f64;
-    let mut tok = 0.0f64;
-    for bal in &tx.meta.post_token_balances {
-        let amt = bal.ui_token_amount.ui_amount.unwrap_or(0.0);
-        if bal.mint == wsol { sol += amt; }
-        else if bal.mint.len() > 30 { tok += amt; }
-    }
-    if sol > 0.0 && tok > 0.0 { Some((sol, tok)) } else { None }
-}
-
-fn find_mint_address(tx: &TxResult) -> Option<String> {
-    let wsol = "So11111111111111111111111111111111111111112";
-    for bal in &tx.meta.post_token_balances {
-        if bal.mint != wsol && bal.mint.len() > 30 { return Some(bal.mint.clone()); }
-    }
-    None
-}
-
-fn chrono_now_static() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = now.as_secs();
-    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }

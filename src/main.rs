@@ -1,227 +1,283 @@
 mod config;
 mod types;
-mod ws_client;
 mod rpc_client;
-mod dex;
 mod migration;
-mod display_tui;
 mod executor;
 mod jito;
 mod swap;
-use crate::config::{Config, PAPER_TRADE, TRADE_AMOUNT_SOL, TRADE_HISTORY_FILE};
-use crate::ws_client::{LogSource, WssLog};
+mod bitquery;
+mod logger;
+mod watchlist;
+mod state;
+mod storage;
+mod web;
+use crate::config::{PAPER_TRADE, TRADE_AMOUNT_SOL, TRADE_MIN_GAP, TRADE_MAX_GAP, TRADE_MIN_LIQ, SAFETY_CHECK_ENABLED, TRADE_HISTORY_FILE};
 use crate::migration::MigrationProcessor;
-use crate::display_tui::App;
 use crate::executor::{Executor, TradeLogger};
-use crate::types::TradeStatus;
+use crate::bitquery::BitqueryClient;
+use crate::watchlist::Watchlist;
+use crate::state::{ConfigData, SharedState, WatchedTokenData, TradeRecordData};
+use crate::storage::TradeStore;
 use solana_sdk::signature::Signer;
-use std::collections::HashSet;
-
+use std::collections::VecDeque;
+use std::sync::Arc;
 use anyhow::Result;
-use std::fs::OpenOptions;
-use std::io::{self, Write};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use ratatui::{
-    backend::CrosstermBackend, Terminal,
-};
-use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
 
 fn log_msg(msg: &str) {
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open("pump_scanner.log") {
-        let _ = writeln!(f, "[{}] {}", chrono_now(), msg);
-    }
+    logger::log_msg("MAIN", msg);
 }
 
-fn chrono_now() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = now.as_secs();
-    format!("{:02}:{:02}:{:02}", (secs % 86400) / 3600, (secs % 3600) / 60, secs % 60)
-}
+const MAX_SEEN_SIGS: usize = 5000;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    println!("Pump Scanner starting... check pump_scanner.log for status. Press Ctrl+C to stop.");
+    println!("Pump Scanner v0.5 starting...");
+    logger::init_log("pump_scanner.log");
+    log_msg("=== START v0.5 ===");
 
-    // Restore terminal on panic
-    let orig_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen, crossterm::event::DisableMouseCapture);
-        orig_hook(panic_info);
-    }));
+    let cfg = config::Config::from_env()?;
 
-    log_msg("=== DIAGNOSTIC MODE (separate subscriptions) ===");
+    // ── Shared State ──
+    let executor = Executor::new(cfg.private_key.as_deref(), cfg.jito_urls.clone(), cfg.rpc_urls.clone());
+    let config_data = ConfigData {
+        min_liq: TRADE_MIN_LIQ,
+        min_gap: TRADE_MIN_GAP,
+        max_gap: TRADE_MAX_GAP,
+        trade_amount: TRADE_AMOUNT_SOL,
+        paper_trade: PAPER_TRADE,
+        safety_check: SAFETY_CHECK_ENABLED,
+        dexes: vec!["PumpSwap".into(), "Raydium".into()],
+        wallet: match &executor.wallet {
+            Some(kp) => { let pk = kp.pubkey().to_string(); if pk.len()>11 { format!("{}..{}", &pk[..4], &pk[pk.len()-3..]) } else { pk } }
+            None => "No Wallet".into(),
+        },
+    };
+    let state = Arc::new(SharedState::new(config_data));
 
-    let (log_tx, mut log_rx) = mpsc::channel::<WssLog>(4096);
-    let wss_cfg = Config::from_env()?;
-
+    // ── Task 1: Bitquery gRPC Bot ──
+    let (event_tx, mut event_rx) = mpsc::channel::<crate::bitquery::PoolEvent>(512);
+    let bq = BitqueryClient::new(&cfg);
+    bq.set_sender(event_tx);
+    let bq = Arc::new(bq);
+    let bq_task = bq.clone();
     tokio::spawn(async move {
-        log_msg("WSS connecting (pump.fun + Meteora DBC + Meteora DLMM)...");
-        if let Err(e) = ws_client::connect_and_subscribe(&wss_cfg, log_tx).await {
-            log_msg(&format!("WSS ERROR: {}", e));
+        log_msg("Bitquery gRPC: starting...");
+        if let Err(e) = bq_task.run().await {
+            log_msg(&format!("Bitquery FATAL: {}", e));
         }
     });
 
-    let processor_cfg = Config::from_env()?;
-    let processor = MigrationProcessor::new(processor_cfg);
-
-    let executor_cfg = Config::from_env()?;
-    let executor = Executor::new(
-        executor_cfg.private_key.as_deref(),
-        &executor_cfg.jito_url,
-        &executor_cfg.http_url,
-    );
-    if executor.wallet.is_some() {
-        log_msg("Executor ready: wallet loaded, Jito configured");
-    } else {
-        log_msg("Executor: no wallet (set PRIVATE_KEY in .env for live trading). Paper trade only.");
-    }
-
-    let mut trade_logger = TradeLogger::new(TRADE_HISTORY_FILE).await?;
-    log_msg(&format!("Trade history: {}", TRADE_HISTORY_FILE));
-
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    println!("Initializing TUI dashboard...");
-
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let mut app = App::new();
-    let mut tracked_mints: HashSet<String> = HashSet::new();
-    app.connected = true;
-    app.is_paper = PAPER_TRADE;
-    app.trade_amount = TRADE_AMOUNT_SOL;
-    app.wallet_short = match &executor.wallet {
-        Some(kp) => {
-            let pk = kp.pubkey().to_string();
-            if pk.len() > 11 { format!("{}..{}", &pk[..4], &pk[pk.len()-3..]) }
-            else { pk }
-        }
-        None => "No Wallet".into(),
-    };
-    app.add_log("Subscribed: pump.fun + Meteora DBC + Meteora DLMM".into());
-
-    let tick_rate = Duration::from_millis(200);
-    let mut last_tick = Instant::now();
-    let mut last_status = Instant::now();
-
-    log_msg("TUI active");
-
-    loop {
-        let timeout = tick_rate.checked_sub(last_tick.elapsed()).unwrap_or(Duration::ZERO);
-
-        if crossterm::event::poll(timeout)? {
-            if let Event::Key(key) = event::read()? {
-                if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc { break; }
-                if key.code == KeyCode::Down {
-                    let i = app.state.selected().unwrap_or(0);
-                    if app.migrations.len() > 0 { app.state.select(Some((i + 1).min(app.migrations.len() - 1))); }
+    // ── Background: blockhash refresh with URL rotation ──
+    let rpc_urls = cfg.rpc_urls.clone();
+    tokio::spawn(async move {
+        let mut current_idx = 0;
+        let mut bh_rpc = solana_client::nonblocking::rpc_client::RpcClient::new_with_commitment(
+            rpc_urls[current_idx].clone(), solana_sdk::commitment_config::CommitmentConfig::processed(),
+        );
+        loop {
+            match bh_rpc.get_latest_blockhash().await {
+                Ok(bh) => {
+                    crate::swap::set_shared_blockhash(bh);
                 }
-                if key.code == KeyCode::Up {
-                    let i = app.state.selected().unwrap_or(0);
-                    if i > 0 { app.state.select(Some(i - 1)); }
-                }
-            }
-        }
-
-        while let Ok(wss_log) = log_rx.try_recv() {
-            app.events_count += 1;
-
-            let joined = wss_log.logs.join(" ");
-            let dex_match = dex::describe_match(&joined);
-
-            // Log every 50th event for diagnostic sampling
-            if app.events_count % 50 == 0 {
-                let src = match wss_log.source {
-                    LogSource::PumpFun => "pump",
-                    LogSource::MeteoraDbc => "dbc",
-                    LogSource::MeteoraDlmm => "dlmm",
-                };
-                log_msg(&format!("[{}] sig={} dex={}", src, &wss_log.signature[..12], dex_match));
-                for l in wss_log.logs.iter().take(3) {
-                    if l.contains("invoke") || l.contains("log:") {
-                        log_msg(&format!("  [LOG] {}", l));
-                    }
-                }
-            }
-
-            let is_migration = dex::detect_dex(&joined).is_some();
-            if !is_migration {
-                app.filtered_count += 1;
-                continue;
-            }
-
-            app.add_log(format!("MIGRATION: {} {}", &wss_log.signature[..12], dex_match));
-
-            match processor.process_log(&wss_log.logs, &wss_log.signature).await {
-                Ok(Some(m)) => {
-                    log_msg(&format!("GAP: {} {} pump={:.8} dex={:.8} gap={:+.2}%",
-                        m.mint_short, m.dex, m.pump_price, m.dex_price, m.gap_pct));
-                    app.add_log(format!("GAP: {} {} {:.2}%", m.mint_short, m.dex, m.gap_pct));
-                    app.total_count += 1;
-                    let mut m_clone = m.clone();
-                    m_clone.idx = app.total_count;
-                    app.add_migration(m_clone.clone());
-
-                    let trade_result = executor.execute_atomic_arb(&m, &mut trade_logger).await;
-                    match trade_result {
-                        Ok(record) => {
-                            let profit = record.gap_pct / 100.0 * app.trade_amount;
-                            // Only count P&L for successful trades, once per unique mint
-                            if record.status == TradeStatus::Success && tracked_mints.insert(m.mint.clone()) {
-                                app.total_profit_est += profit;
-                            }
-                            let p_sign = if profit >= 0.0 { "+" } else { "" };
-                            log_msg(&format!("#{} {} {} | gap={:+.2}% | profit={}{:.4} SOL",
-                                record.id, if PAPER_TRADE { "PAPER" } else { "TRADE" },
-                                m.mint_short, record.gap_pct, p_sign, profit));
-                            // Update the migration row with trade status
-                            if let Some(existing) = app.migrations.iter_mut().find(|e| e.mint == m.mint) {
-                                existing.trade_id = record.id;
-                                existing.trade_status = record.status.clone();
-                            }
-                            app.add_log(format!("#{} {} {} | {}{:.4} SOL", record.id, record.status, m.mint_short, p_sign, profit));
-                        }
-                        Err(e) => {
-                            log_msg(&format!("TRADE ERROR: {}", e));
-                        }
-                    }
-                }
-                Ok(None) => {}
                 Err(e) => {
-                    log_msg(&format!("ERROR: {}", e));
-                    app.add_log(format!("ERROR: {}", e));
+                    log_msg(&format!("Blockhash refresh failed on {}: {}", rpc_urls[current_idx], e));
+                    current_idx = (current_idx + 1) % rpc_urls.len();
+                    log_msg(&format!("Rotating blockhash RPC to: {}", rpc_urls[current_idx]));
+                    bh_rpc = solana_client::nonblocking::rpc_client::RpcClient::new_with_commitment(
+                        rpc_urls[current_idx].clone(), solana_sdk::commitment_config::CommitmentConfig::processed(),
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    });
+
+    // ── Core Components ──
+    let processor = MigrationProcessor::new(config::Config::from_env()?);
+    let mut trade_logger = TradeLogger::new(TRADE_HISTORY_FILE).await?;
+    let trade_store = TradeStore::new("trades.jsonl");
+    let mut watchlist = Watchlist::new(600);
+    let mut seen_sigs: VecDeque<String> = VecDeque::new();
+    let mut seen_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let startup = Instant::now();
+
+    // ── Task 2: Web Dashboard ──
+    let web_state = state.clone();
+    tokio::spawn(async move {
+        web::serve(web_state, 8080).await;
+    });
+
+    log_msg(&format!("Bot ready. Trade amount: {} SOL | Paper: {} | Safety: {}", 
+        TRADE_AMOUNT_SOL, PAPER_TRADE, SAFETY_CHECK_ENABLED));
+
+    // ── Main Bot Loop (event-driven) ──
+    let mut state_update_interval = tokio::time::interval(Duration::from_secs(1));
+    
+    loop {
+        tokio::select! {
+            // Process incoming events
+            Some(event) = event_rx.recv() => {
+                // Dedup with bounded set
+                if !seen_set.insert(event.signature.clone()) { continue; }
+                seen_sigs.push_back(event.signature.clone());
+                while seen_sigs.len() > MAX_SEEN_SIGS {
+                    if let Some(old) = seen_sigs.pop_front() {
+                        seen_set.remove(&old);
+                    }
+                }
+
+                if let Ok(mut s) = state.inner.write() { s.events_count += 1; }
+
+                let is_scanning = state.inner.read().map(|s| s.scan_enabled).unwrap_or(false);
+                if !is_scanning { continue; }
+
+                match processor.process_event(&event).await {
+                    Ok(Some(m)) => {
+                        watchlist.add_or_update(
+                            &m.mint, &m.mint_short, m.dex.clone(), &event.pool_address,
+                            m.pump_price, m.dex_price, m.liq_sol, m.token_decimals,
+                            m.pump_swap_accounts.clone(), m.raydium_accounts.clone(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            // Periodic state updates + trade processing
+            _ = state_update_interval.tick() => {
+                if let Ok(mut state_write) = state.inner.write() {
+                    state_write.uptime_secs = startup.elapsed().as_secs();
+                    state_write.bitquery_connected = true;
+                }
+
+                // Check for manual trade request
+                let pending = state.inner.read().ok().and_then(|s| s.pending_trade_mint.clone());
+                if let Some(ref mint_to_trade) = pending {
+                    let found = watchlist.active_tokens().into_iter().find(|t| t.mint == *mint_to_trade);
+                    if let Some(t) = found {
+                        // Build TokenMigration WITH swap accounts from watchlist
+                        let token_migration = crate::types::TokenMigration {
+                            idx: 0, trade_id: 0, trade_status: crate::types::TradeStatus::Pending,
+                            mint: t.mint.clone(), mint_short: t.mint_short.clone(),
+                            timestamp: crate::types::chrono_now(),
+                            dex: t.dex.clone(),
+                            liq_sol: t.liq_sol,
+                            pump_price: t.pump_price,
+                            dex_price: t.current_dex_price,
+                            gap_pct: t.arb_gap_pct(),
+                            pump_swap_accounts: t.pump_swap_accounts.clone(),
+                            raydium_accounts: t.raydium_accounts.clone(),
+                            meteora_accounts: None,
+                            pool_address: t.pool.clone(),
+                            token_decimals: t.token_decimals,
+                        };
+
+                        log_msg(&format!("MANUAL TRADE: {} {} gap={:+.2}% liq={:.1}",
+                            t.mint_short, t.dex, t.arb_gap_pct(), t.liq_sol));
+
+                        let trade = executor.execute_atomic_arb(
+                            &token_migration, &mut trade_logger, Some(state.clone())
+                        ).await;
+
+                        match trade {
+                            Ok(record) => {
+                                let profit = record.gap_pct / 100.0 * TRADE_AMOUNT_SOL;
+                                let trade_data = TradeRecordData {
+                                    id: record.id, timestamp: record.timestamp.clone(),
+                                    mint: t.mint_short.clone(), dex: t.dex.to_string(),
+                                    gap_pct: record.gap_pct, profit_sol: profit.max(0.0),
+                                    status: record.status.to_string(),
+                                    error_reason: record.error_reason.clone(),
+                                };
+                                trade_store.append(&trade_data);
+
+                                let result_status = record.status.to_string();
+                                let result_error = if record.status == crate::types::TradeStatus::Success {
+                                    String::new()
+                                } else {
+                                    record.error_reason.clone()
+                                };
+
+                                if let Ok(mut s) = state.inner.write() {
+                                    if record.status == crate::types::TradeStatus::Success {
+                                        s.total_profit_est += profit;
+                                        s.trades_count += 1;
+                                    }
+                                    s.recent_trades.insert(0, trade_data);
+                                    if s.recent_trades.len() > 20 { s.recent_trades.pop(); }
+                                    s.last_trade_result = Some(crate::state::TradeResultData {
+                                        token: t.mint_short.clone(),
+                                        dex: t.dex.to_string(),
+                                        gap_pct: record.gap_pct,
+                                        profit_sol: profit.max(0.0),
+                                        status: result_status.clone(),
+                                        error_reason: result_error,
+                                        time: crate::types::chrono_now(),
+                                    });
+                                    s.pending_trade_mint = None;
+                                    s.trade_phase = "idle".into();
+                                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                    s.cooldown_until = now + 30;
+                                }
+                                log_msg(&format!("#{} RESULT: {} | status={}", record.id, t.mint_short, result_status));
+                            }
+                            Err(e) => {
+                                if let Ok(mut s) = state.inner.write() {
+                                    s.last_trade_result = Some(crate::state::TradeResultData {
+                                        token: t.mint_short.clone(),
+                                        dex: t.dex.to_string(),
+                                        gap_pct: t.arb_gap_pct(), profit_sol: 0.0,
+                                        status: "Error".into(),
+                                        error_reason: format!("{}", e),
+                                        time: crate::types::chrono_now(),
+                                    });
+                                    s.pending_trade_mint = None;
+                                    s.trade_phase = "idle".into();
+                                }
+                                log_msg(&format!("TRADE ERROR: {} {}", t.mint_short, e));
+                            }
+                        }
+                    } else {
+                        if let Ok(mut s) = state.inner.write() {
+                            s.pending_trade_mint = None;
+                            s.trade_phase = "idle".into();
+                            s.last_trade_result = Some(crate::state::TradeResultData {
+                                token: mint_to_trade.clone(), dex: "?".into(),
+                                gap_pct: 0.0, profit_sol: 0.0,
+                                status: "Error".into(),
+                                error_reason: "token not in watchlist (expired?)".into(),
+                                time: crate::types::chrono_now(),
+                            });
+                        }
+                    }
+                }
+
+                // Update watchlist snapshot
+                let _expired = watchlist.purge_expired();
+                let active = watchlist.active_tokens();
+                let max_show: usize = 20;
+                let active: Vec<_> = active.into_iter().take(max_show).collect();
+
+                if let Ok(mut s) = state.inner.write() {
+                    s.watchlist = active.iter().map(|t| WatchedTokenData {
+                        mint: t.mint.clone(),
+                        mint_short: t.mint_short.clone(),
+                        dex: t.dex.to_string(),
+                        pump_price: t.pump_price,
+                        init_dex_price: t.init_dex_price,
+                        current_dex_price: t.current_dex_price,
+                        arb_pct: t.arb_gap_pct(),
+                        price_change_pct: t.price_change_pct(),
+                        age_secs: t.age_secs(),
+                        status: if t.arb_gap_pct() > 0.5 { "⚡PROFITABLE".into() }
+                                else if t.arb_gap_pct() > -50.0 { "◇ Watching".into() }
+                                else { "✕ Skip".into() },
+                    }).collect();
+                    s.watchlist_count = s.watchlist.len();
                 }
             }
         }
-
-        if last_status.elapsed() >= Duration::from_secs(15) {
-            log_msg(&format!("STATUS: events={} filtered={} migrations={}",
-                app.events_count, app.filtered_count, app.migrations.len()));
-            app.add_log(format!("Status: {} events, {} migrations", app.events_count, app.migrations.len()));
-            last_status = Instant::now();
-        }
-
-        if last_tick.elapsed() >= tick_rate {
-            app.connected = true;
-            let _ = terminal.draw(|f| app.render(f));
-            last_tick = Instant::now();
-        }
     }
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
-    terminal.show_cursor()?;
-    log_msg("=== SHUTDOWN ===");
-    Ok(())
 }

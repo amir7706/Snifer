@@ -2,5 +2,8 @@
 .env
 pump_scanner.log
 trades.csv
+trades.jsonl
 stderr*.log
 stdout*.log
+bot_*.log
+b_*.log
